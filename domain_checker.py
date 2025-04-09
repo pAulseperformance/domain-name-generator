@@ -371,14 +371,16 @@ def check_domains_batch(limit=10):
     print("\n")
     return sorted(results, key=lambda x: "Available" in x[1], reverse=True)
 
-def get_all_available_domains(tld=None, max_price=None, sort_by='price'):
+def get_all_available_domains(tld=None, max_price=None, sort_by='price', page=0, per_page=50):
     """
     Get all available domains from the database with filtering options.
     
     Args:
         tld (str): Filter by top-level domain (e.g., 'com', 'io', 'ai')
         max_price (float): Maximum price filter
-        sort_by (str): Sort by 'price' or 'name'
+        sort_by (str): Sort by 'price', 'name', or 'length'
+        page (int): Page number (0-based)
+        per_page (int): Number of results per page
     """
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
@@ -387,24 +389,44 @@ def get_all_available_domains(tld=None, max_price=None, sort_by='price'):
     params = []
     
     if tld:
-        query += " AND domain LIKE ?"
-        params.append(f"%.{tld}")
+        # Fix TLD filtering to match exact TLD at the end of domain
+        query += " AND domain LIKE '%." + tld + "'"
     
     if max_price:
         query += " AND estimated_price <= ?"
         params.append(max_price)
     
+    # Add DESC to sort in reverse order
     if sort_by == 'price':
-        query += " ORDER BY estimated_price"
+        query += " ORDER BY estimated_price DESC"
+    elif sort_by == 'length':
+        query += " ORDER BY length(domain) DESC"
     else:  # sort by name
-        query += " ORDER BY domain"
+        query += " ORDER BY domain DESC"
+    
+    # Add pagination
+    query += " LIMIT ? OFFSET ?"
+    params.extend([per_page, page * per_page])
     
     cursor.execute(query, params)
     results = cursor.fetchall()
     
+    # Get total count for pagination
+    count_query = "SELECT COUNT(*) FROM domains WHERE available = 1"
+    count_params = []
+    if tld:
+        # Fix TLD filtering in count query too
+        count_query += " AND domain LIKE '%." + tld + "'"
+    if max_price:
+        count_query += " AND estimated_price <= ?"
+        count_params.append(max_price)
+    
+    cursor.execute(count_query, count_params)
+    total_count = cursor.fetchone()[0]
+    
     conn.close()
     
-    return results
+    return results, total_count
 
 def get_queue_count():
     """Get count of domains in the queue."""
@@ -530,63 +552,101 @@ def generate_and_queue_domains():
 
 def display_available_domains():
     """Interactive function to display available domains with filtering options."""
-    print(f"\n{Fore.CYAN}Available Domains Filter Options:{Style.RESET_ALL}")
-    print(f"{Fore.YELLOW}1. Show all domains")
-    print("2. Show only .com domains")
-    print("3. Show only .io domains")
-    print("4. Show only .ai domains")
-    print("5. Filter by maximum price")
-    print(f"6. Back to main menu{Style.RESET_ALL}")
+    page = 0
+    per_page = 50
     
-    choice = input(f"\n{Fore.YELLOW}Select an option (1-6):{Style.RESET_ALL} ")
-    
-    tld = None
-    max_price = None
-    
-    if choice == '2':
-        tld = 'com'
-    elif choice == '3':
-        tld = 'io'
-    elif choice == '4':
-        tld = 'ai'
-    elif choice == '5':
-        try:
-            max_price = float(input(f"{Fore.CYAN}Enter maximum price (USD):{Style.RESET_ALL} "))
-        except ValueError:
-            print(f"{Fore.RED}Invalid price. Showing all domains.{Style.RESET_ALL}")
-    elif choice == '6':
-        return
-    
-    # Ask for sort preference
-    print(f"\n{Fore.CYAN}Sort Options:{Style.RESET_ALL}")
-    print(f"{Fore.YELLOW}1. Sort by price (lowest first)")
-    print(f"2. Sort by name{Style.RESET_ALL}")
-    sort_choice = input(f"\n{Fore.YELLOW}Select sorting option (1-2):{Style.RESET_ALL} ")
-    sort_by = 'name' if sort_choice == '2' else 'price'
-    
-    results = get_all_available_domains(tld, max_price, sort_by)
-    
-    if results:
-        formatted_results = []
-        for domain, price in results:
-            formatted_results.append([
-                domain,
-                f"{Fore.GREEN}Available{Style.RESET_ALL}",
-                f"{Fore.GREEN}${price}{Style.RESET_ALL}"
-            ])
+    while True:
+        print(f"\n{Fore.CYAN}Available Domains Filter Options:{Style.RESET_ALL}")
+        print(f"{Fore.YELLOW}1. Show all domains")
+        print("2. Show only .com domains")
+        print("3. Show only .io domains")
+        print("4. Show only .ai domains")
+        print("5. Filter by maximum price")
+        print(f"6. Back to main menu{Style.RESET_ALL}")
         
-        print(f"\n{Fore.GREEN}Available Domains:{Style.RESET_ALL}")
-        if tld:
-            print(f"{Fore.YELLOW}Showing only .{tld} domains{Style.RESET_ALL}")
-        if max_price:
-            print(f"{Fore.YELLOW}Maximum price: ${max_price}{Style.RESET_ALL}")
-        print(f"{Fore.YELLOW}Sorted by: {sort_by}{Style.RESET_ALL}")
-        print(f"{Fore.YELLOW}Found {len(formatted_results)} domains{Style.RESET_ALL}\n")
+        choice = input(f"\n{Fore.YELLOW}Select an option (1-6):{Style.RESET_ALL} ")
         
-        headers = ["Domain", "Status", "Est. Price"]
-        print(tabulate(formatted_results, headers=headers, tablefmt="grid"))
-    else:
-        print(f"\n{Fore.YELLOW}No available domains found matching your criteria.{Style.RESET_ALL}")
+        if choice == '6':
+            return
+        
+        tld = None
+        max_price = None
+        
+        if choice == '2':
+            tld = 'com'
+        elif choice == '3':
+            tld = 'io'
+        elif choice == '4':
+            tld = 'ai'
+        elif choice == '5':
+            try:
+                max_price = float(input(f"{Fore.CYAN}Enter maximum price (USD):{Style.RESET_ALL} "))
+            except ValueError:
+                print(f"{Fore.RED}Invalid price. Showing all domains.{Style.RESET_ALL}")
+        
+        # Ask for sort preference
+        print(f"\n{Fore.CYAN}Sort Options:{Style.RESET_ALL}")
+        print(f"{Fore.YELLOW}1. Sort by price (highest first)")
+        print("2. Sort by name (reverse)")
+        print(f"3. Sort by length (longest first){Style.RESET_ALL}")
+        sort_choice = input(f"\n{Fore.YELLOW}Select sorting option (1-3):{Style.RESET_ALL} ")
+        
+        if sort_choice == '2':
+            sort_by = 'name'
+        elif sort_choice == '3':
+            sort_by = 'length'
+        else:
+            sort_by = 'price'
+        
+        while True:
+            results, total_count = get_all_available_domains(tld, max_price, sort_by, page, per_page)
+            total_pages = (total_count + per_page - 1) // per_page
+            
+            if results:
+                formatted_results = []
+                for domain, price in results:
+                    domain_length = len(domain)
+                    formatted_results.append([
+                        domain,
+                        f"{Fore.GREEN}Available{Style.RESET_ALL}",
+                        f"{Fore.GREEN}${price}{Style.RESET_ALL}",
+                        f"{Fore.CYAN}{domain_length}{Style.RESET_ALL}"
+                    ])
+                
+                print(f"\n{Fore.GREEN}Available Domains (Page {page + 1} of {total_pages}):{Style.RESET_ALL}")
+                if tld:
+                    print(f"{Fore.YELLOW}Showing only .{tld} domains{Style.RESET_ALL}")
+                if max_price:
+                    print(f"{Fore.YELLOW}Maximum price: ${max_price}{Style.RESET_ALL}")
+                print(f"{Fore.YELLOW}Sorted by: {sort_by} (reverse order){Style.RESET_ALL}")
+                print(f"{Fore.YELLOW}Showing {len(formatted_results)} of {total_count} domains{Style.RESET_ALL}\n")
+                
+                headers = ["Domain", "Status", "Est. Price", "Length"]
+                print(tabulate(formatted_results, headers=headers, tablefmt="grid"))
+                
+                print(f"\n{Fore.CYAN}Navigation Options:{Style.RESET_ALL}")
+                print(f"{Fore.YELLOW}n: Next page")
+                print("p: Previous page")
+                print("f: First page")
+                print("l: Last page")
+                print(f"b: Back to filters{Style.RESET_ALL}")
+                
+                nav_choice = input(f"\n{Fore.YELLOW}Enter option:{Style.RESET_ALL} ").lower()
+                
+                if nav_choice == 'n' and page < total_pages - 1:
+                    page += 1
+                elif nav_choice == 'p' and page > 0:
+                    page -= 1
+                elif nav_choice == 'f':
+                    page = 0
+                elif nav_choice == 'l':
+                    page = total_pages - 1
+                elif nav_choice == 'b':
+                    break
+            else:
+                print(f"\n{Fore.YELLOW}No available domains found matching your criteria.{Style.RESET_ALL}")
+                input(f"\n{Fore.CYAN}Press Enter to return to filters...{Style.RESET_ALL}")
+                break
 
 def view_queue_contents():
     """View the current contents of the domain queue with timestamps."""
@@ -622,6 +682,93 @@ def view_queue_contents():
         headers = ["Domain", "Added/Updated On"]
         print(tabulate(formatted_results, headers=headers, tablefmt="grid"))
 
+def recheck_domains():
+    """Recheck domains that are already in the database."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    
+    print(f"\n{Fore.CYAN}Recheck Options:{Style.RESET_ALL}")
+    print(f"{Fore.YELLOW}1. Recheck all domains")
+    print("2. Recheck domains older than 30 days")
+    print("3. Recheck only taken domains")
+    print("4. Recheck only available domains")
+    print(f"5. Back to main menu{Style.RESET_ALL}")
+    
+    choice = input(f"\n{Fore.YELLOW}Select an option (1-5):{Style.RESET_ALL} ")
+    
+    if choice == '5':
+        return
+    
+    # Base query to get domains
+    query = "SELECT domain FROM domains"
+    params = []
+    
+    # Add conditions based on user choice
+    if choice == '2':
+        query += " WHERE last_checked < datetime('now', '-30 days')"
+    elif choice == '3':
+        query += " WHERE available = 0"
+    elif choice == '4':
+        query += " WHERE available = 1"
+    
+    cursor.execute(query, params)
+    domains = [row[0] for row in cursor.fetchall()]
+    
+    if not domains:
+        print(f"\n{Fore.YELLOW}No domains found matching your criteria.{Style.RESET_ALL}")
+        conn.close()
+        return
+    
+    print(f"\n{Fore.CYAN}Found {len(domains)} domains to recheck.{Style.RESET_ALL}")
+    
+    # Ask how many domains to recheck
+    try:
+        limit = int(input(f"\n{Fore.YELLOW}How many domains to recheck? (Enter number or 0 for all):{Style.RESET_ALL} "))
+        if limit > 0:
+            domains = domains[:limit]
+    except ValueError:
+        print(f"{Fore.RED}Invalid input. Will recheck all domains.{Style.RESET_ALL}")
+    
+    # First, clear the last_checked timestamp for these domains
+    # This ensures they will be treated as new domains when added to the queue
+    placeholders = ','.join('?' * len(domains))
+    cursor.execute(f"""
+        UPDATE domains 
+        SET last_checked = NULL 
+        WHERE domain IN ({placeholders})
+    """, domains)
+    conn.commit()
+    
+    # Now add domains to queue
+    now = datetime.now().isoformat()
+    for domain in domains:
+        cursor.execute("""
+            INSERT OR REPLACE INTO domain_queue (domain, added_on)
+            VALUES (?, ?)
+        """, (domain, now))
+    
+    conn.commit()
+    added = len(domains)
+    print(f"\n{Fore.GREEN}Added {added} domains to the check queue.{Style.RESET_ALL}")
+    conn.close()
+    
+    # Ask if user wants to check them now
+    if added > 0:
+        choice = input(f"\n{Fore.YELLOW}Would you like to check these domains now? (y/n):{Style.RESET_ALL} ")
+        if choice.lower() == 'y':
+            batch_size = min(10, added)  # Check up to 10 at a time
+            results = check_domains_batch(batch_size)
+            if results:
+                print(f"\n{Fore.GREEN}Results:{Style.RESET_ALL}")
+                headers = ["Domain", "Status", "Est. Price"]
+                print(tabulate(results, headers=headers, tablefmt="grid"))
+                
+            # Show remaining queue count
+            queue_count = get_queue_count()
+            if queue_count > 0:
+                print(f"\n{Fore.CYAN}Remaining domains in queue: {queue_count}{Style.RESET_ALL}")
+                print(f"{Fore.YELLOW}Use option 2 from the main menu to continue checking.{Style.RESET_ALL}")
+
 def interactive_menu():
     """Display and handle the interactive menu."""
     while True:
@@ -644,9 +791,10 @@ def interactive_menu():
         print("4. Add default domains to queue")
         print("5. View database stats")
         print("6. View queue contents")
-        print(f"7. Exit{Style.RESET_ALL}")
+        print("7. Recheck existing domains")
+        print(f"8. Exit{Style.RESET_ALL}")
         
-        choice = input(f"\n{Fore.YELLOW}Select an option (1-7):{Style.RESET_ALL} ")
+        choice = input(f"\n{Fore.YELLOW}Select an option (1-8):{Style.RESET_ALL} ")
         
         if choice == '1':
             generate_and_queue_domains()
@@ -678,6 +826,8 @@ def interactive_menu():
         elif choice == '6':
             view_queue_contents()
         elif choice == '7':
+            recheck_domains()
+        elif choice == '8':
             print(f"\n{Fore.GREEN}Goodbye!{Style.RESET_ALL}")
             break
         else:
