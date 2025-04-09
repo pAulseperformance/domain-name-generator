@@ -319,12 +319,35 @@ def check_domains_batch(limit=10):
     print("\n")
     return sorted(results, key=lambda x: "Available" in x[1], reverse=True)
 
-def get_all_available_domains():
-    """Get all available domains from the database."""
+def get_all_available_domains(tld=None, max_price=None, sort_by='price'):
+    """
+    Get all available domains from the database with filtering options.
+    
+    Args:
+        tld (str): Filter by top-level domain (e.g., 'com', 'io', 'ai')
+        max_price (float): Maximum price filter
+        sort_by (str): Sort by 'price' or 'name'
+    """
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     
-    cursor.execute("SELECT domain, estimated_price FROM domains WHERE available = 1 ORDER BY estimated_price")
+    query = "SELECT domain, estimated_price FROM domains WHERE available = 1"
+    params = []
+    
+    if tld:
+        query += " AND domain LIKE ?"
+        params.append(f"%.{tld}")
+    
+    if max_price:
+        query += " AND estimated_price <= ?"
+        params.append(max_price)
+    
+    if sort_by == 'price':
+        query += " ORDER BY estimated_price"
+    else:  # sort by name
+        query += " ORDER BY domain"
+    
+    cursor.execute(query, params)
     results = cursor.fetchall()
     
     conn.close()
@@ -453,6 +476,66 @@ def generate_and_queue_domains():
     else:
         print(f"\n{Fore.YELLOW}Domains were not queued.{Style.RESET_ALL}")
 
+def display_available_domains():
+    """Interactive function to display available domains with filtering options."""
+    print(f"\n{Fore.CYAN}Available Domains Filter Options:{Style.RESET_ALL}")
+    print(f"{Fore.YELLOW}1. Show all domains")
+    print("2. Show only .com domains")
+    print("3. Show only .io domains")
+    print("4. Show only .ai domains")
+    print("5. Filter by maximum price")
+    print(f"6. Back to main menu{Style.RESET_ALL}")
+    
+    choice = input(f"\n{Fore.YELLOW}Select an option (1-6):{Style.RESET_ALL} ")
+    
+    tld = None
+    max_price = None
+    
+    if choice == '2':
+        tld = 'com'
+    elif choice == '3':
+        tld = 'io'
+    elif choice == '4':
+        tld = 'ai'
+    elif choice == '5':
+        try:
+            max_price = float(input(f"{Fore.CYAN}Enter maximum price (USD):{Style.RESET_ALL} "))
+        except ValueError:
+            print(f"{Fore.RED}Invalid price. Showing all domains.{Style.RESET_ALL}")
+    elif choice == '6':
+        return
+    
+    # Ask for sort preference
+    print(f"\n{Fore.CYAN}Sort Options:{Style.RESET_ALL}")
+    print(f"{Fore.YELLOW}1. Sort by price (lowest first)")
+    print(f"2. Sort by name{Style.RESET_ALL}")
+    sort_choice = input(f"\n{Fore.YELLOW}Select sorting option (1-2):{Style.RESET_ALL} ")
+    sort_by = 'name' if sort_choice == '2' else 'price'
+    
+    results = get_all_available_domains(tld, max_price, sort_by)
+    
+    if results:
+        formatted_results = []
+        for domain, price in results:
+            formatted_results.append([
+                domain,
+                f"{Fore.GREEN}Available{Style.RESET_ALL}",
+                f"{Fore.GREEN}${price}{Style.RESET_ALL}"
+            ])
+        
+        print(f"\n{Fore.GREEN}Available Domains:{Style.RESET_ALL}")
+        if tld:
+            print(f"{Fore.YELLOW}Showing only .{tld} domains{Style.RESET_ALL}")
+        if max_price:
+            print(f"{Fore.YELLOW}Maximum price: ${max_price}{Style.RESET_ALL}")
+        print(f"{Fore.YELLOW}Sorted by: {sort_by}{Style.RESET_ALL}")
+        print(f"{Fore.YELLOW}Found {len(formatted_results)} domains{Style.RESET_ALL}\n")
+        
+        headers = ["Domain", "Status", "Est. Price"]
+        print(tabulate(formatted_results, headers=headers, tablefmt="grid"))
+    else:
+        print(f"\n{Fore.YELLOW}No available domains found matching your criteria.{Style.RESET_ALL}")
+
 def interactive_menu():
     """Display and handle the interactive menu."""
     while True:
@@ -495,20 +578,7 @@ def interactive_menu():
             else:
                 print(f"\n{Fore.YELLOW}No domains were checked.{Style.RESET_ALL}")
         elif choice == '3':
-            results = get_all_available_domains()
-            if results:
-                formatted_results = []
-                for domain, price in results:
-                    formatted_results.append([
-                        domain,
-                        f"{Fore.GREEN}Available{Style.RESET_ALL}",
-                        f"{Fore.GREEN}${price}{Style.RESET_ALL}"
-                    ])
-                print(f"\n{Fore.GREEN}Available Domains:{Style.RESET_ALL}")
-                headers = ["Domain", "Status", "Est. Price"]
-                print(tabulate(formatted_results, headers=headers, tablefmt="grid"))
-            else:
-                print(f"\n{Fore.YELLOW}No available domains found in database.{Style.RESET_ALL}")
+            display_available_domains()
         elif choice == '4':
             added = add_new_domains_to_check()
             print(f"\n{Fore.GREEN}Added {added} new domains to queue.{Style.RESET_ALL}")
