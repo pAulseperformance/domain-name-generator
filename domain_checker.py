@@ -209,29 +209,43 @@ def add_new_domains_to_check():
 def check_domain_availability(domain):
     """
     Checks if a domain is available by using WHOIS lookup.
-    Returns True if available, False if taken.
+    Returns (available, error) tuple where error is None if check succeeded.
     """
-    try:
-        # Add timeout to avoid hanging on certain domains
-        socket.setdefaulttimeout(5)
-        domain_info = whois.whois(domain)
-        
-        # If we get WHOIS data with a creation date, the domain is registered
-        if domain_info.creation_date or domain_info.registrar:
-            return False
-        
-        # If server not found or no data returned, domain likely available
-        return True
-    except whois.parser.PywhoisError:
-        # This typically means the domain is available
-        return True
-    except Exception as e:
-        # For any other error, we'll assume the domain might be available
-        print(f"\nError checking {domain}: {str(e)}")
-        return True  # Optimistic assumption
-    finally:
-        # Prevent rate limiting by sleeping between requests
-        time.sleep(1)
+    max_retries = 3
+    base_delay = 2  # Base delay in seconds
+    
+    for attempt in range(max_retries):
+        try:
+            # Add timeout to avoid hanging
+            socket.setdefaulttimeout(10)
+            domain_info = whois.whois(domain)
+            
+            # If we get WHOIS data with a creation date, the domain is registered
+            if domain_info.creation_date or domain_info.registrar:
+                return False, None
+            
+            # If no data returned, domain likely available
+            return True, None
+            
+        except whois.parser.PywhoisError as e:
+            if "Connection reset by peer" in str(e):
+                # Rate limiting detected, implement exponential backoff
+                delay = base_delay * (2 ** attempt)
+                print(f"\n{Fore.YELLOW}Rate limit detected for {domain}. Waiting {delay} seconds...{Style.RESET_ALL}")
+                time.sleep(delay)
+                continue
+            # This typically means the domain is available
+            return True, None
+        except Exception as e:
+            error_msg = str(e)
+            if attempt < max_retries - 1:
+                delay = base_delay * (2 ** attempt)
+                print(f"\n{Fore.YELLOW}Error checking {domain}: {error_msg}. Retrying in {delay} seconds...{Style.RESET_ALL}")
+                time.sleep(delay)
+                continue
+            return None, error_msg
+    
+    return None, "Max retries exceeded"
 
 @lru_cache(maxsize=1000)
 def get_domain_price(domain):
@@ -257,18 +271,33 @@ def check_domains_batch(limit=10):
         return []
     
     results = []
-    results_lock = threading.Lock()  # Thread-safe results list
+    failed_domains = []
+    results_lock = threading.Lock()
+    failed_lock = threading.Lock()
     
-    print(f"\nChecking {len(domains_to_check)} domains from queue...")
+    print(f"\n{Fore.CYAN}Checking {len(domains_to_check)} domains from queue...{Style.RESET_ALL}")
+    
+    # Print domains being checked
+    print(f"\n{Fore.YELLOW}Domains to check in this batch:{Style.RESET_ALL}")
+    for domain in domains_to_check:
+        print(f"  - {domain}")
+    print()
     
     def check_single_domain(domain):
         try:
-            if is_domain_in_database(domain):
-                available, price = get_domain_status_from_db(domain)
-            else:
-                available = check_domain_availability(domain)
-                price = get_domain_price(domain)
+            available, error = check_domain_availability(domain)
+            
+            if error:
+                with failed_lock:
+                    failed_domains.append((domain, error))
+                    print(f"{Fore.RED}Domain {domain} failed: {error}{Style.RESET_ALL}")
+                return
+            
+            price = get_domain_price(domain)
+            
+            if available is not None:  # Only save if we got a definitive result
                 save_domain_status(domain, available, price)
+                print(f"{Fore.GREEN}Successfully checked {domain}: {'Available' if available else 'Taken'}{Style.RESET_ALL}")
             
             if not available:
                 status = f"{Fore.RED}Taken{Style.RESET_ALL}"
@@ -279,31 +308,28 @@ def check_domains_batch(limit=10):
             
             with results_lock:
                 results.append([domain, status, price_display])
-                sys.stdout.write(f"\rChecked: {len(results)}/{len(domains_to_check)} domains")
-                sys.stdout.flush()
                 
         except Exception as e:
-            print(f"\nError checking {domain}: {str(e)}")
+            with failed_lock:
+                failed_domains.append((domain, str(e)))
+                print(f"{Fore.RED}Domain {domain} failed with exception: {str(e)}{Style.RESET_ALL}")
     
     try:
         total = len(domains_to_check)
-        bar_width = 40  # Fixed width for progress bar
+        bar_width = 40
         
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = [executor.submit(check_single_domain, domain) for domain in domains_to_check]
             
-            # Show progress bar
             while True:
                 completed = sum(1 for f in futures if f.done())
                 percentage = completed / total
                 filled_length = int(bar_width * percentage)
                 empty_length = bar_width - filled_length
                 
-                # Create the bar with colors
                 bar = (f"{Fore.GREEN}{'█' * filled_length}{Style.RESET_ALL}"
                       f"{Fore.WHITE}{'░' * empty_length}{Style.RESET_ALL}")
                 
-                # Show progress bar with percentage and count
                 sys.stdout.write(f"\rProgress: |{bar}| {percentage:.1%} ({completed}/{total} domains)")
                 sys.stdout.flush()
                 
@@ -314,7 +340,33 @@ def check_domains_batch(limit=10):
             print()  # New line after completion
                 
     except KeyboardInterrupt:
-        print(f"\n\n{Fore.YELLOW}Search cancelled by user. Saving results so far...{Style.RESET_ALL}")
+        print(f"\n\n{Fore.YELLOW}Search cancelled by user. Saving partial results...{Style.RESET_ALL}")
+    
+    # Requeue failed domains
+    if failed_domains:
+        print(f"\n{Fore.YELLOW}Some domains encountered errors and will be requeued:{Style.RESET_ALL}")
+        requeue_domains = []
+        for domain, error in failed_domains:
+            print(f"  - {domain}: {error}")
+            requeue_domains.append(domain)
+        
+        if requeue_domains:
+            with get_db_connection() as conn:
+                cursor = conn.cursor()
+                now = datetime.now().isoformat()
+                
+                # Move failed domains to the back of the queue
+                for domain in requeue_domains:
+                    cursor.execute(
+                        "UPDATE domain_queue SET added_on = ? WHERE domain = ?",
+                        (now, domain)
+                    )
+                conn.commit()
+            
+            # Show queue status after requeuing
+            print(f"\n{Fore.CYAN}Requeued {len(requeue_domains)} domains for later checking.{Style.RESET_ALL}")
+            print(f"{Fore.YELLOW}Queue status after requeuing:{Style.RESET_ALL}")
+            view_queue_contents()
     
     print("\n")
     return sorted(results, key=lambda x: "Available" in x[1], reverse=True)
@@ -536,6 +588,40 @@ def display_available_domains():
     else:
         print(f"\n{Fore.YELLOW}No available domains found matching your criteria.{Style.RESET_ALL}")
 
+def view_queue_contents():
+    """View the current contents of the domain queue with timestamps."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT domain, added_on 
+            FROM domain_queue 
+            ORDER BY added_on DESC
+            LIMIT 50
+        """)
+        queue_items = cursor.fetchall()
+        
+        if not queue_items:
+            print(f"\n{Fore.YELLOW}Queue is empty.{Style.RESET_ALL}")
+            return
+        
+        print(f"\n{Fore.CYAN}Current Queue Contents (Last 50):{Style.RESET_ALL}")
+        formatted_results = []
+        for domain, timestamp in queue_items:
+            # Convert timestamp to datetime for better display
+            try:
+                dt = datetime.fromisoformat(timestamp)
+                formatted_time = dt.strftime("%Y-%m-%d %H:%M:%S")
+            except:
+                formatted_time = timestamp
+            
+            formatted_results.append([
+                domain,
+                formatted_time
+            ])
+        
+        headers = ["Domain", "Added/Updated On"]
+        print(tabulate(formatted_results, headers=headers, tablefmt="grid"))
+
 def interactive_menu():
     """Display and handle the interactive menu."""
     while True:
@@ -556,10 +642,11 @@ def interactive_menu():
         print("2. Check domains in queue")
         print("3. View all available domains")
         print("4. Add default domains to queue")
-        print(f"5. View database stats")
-        print(f"6. Exit{Style.RESET_ALL}")
+        print("5. View database stats")
+        print("6. View queue contents")
+        print(f"7. Exit{Style.RESET_ALL}")
         
-        choice = input(f"\n{Fore.YELLOW}Select an option (1-6):{Style.RESET_ALL} ")
+        choice = input(f"\n{Fore.YELLOW}Select an option (1-7):{Style.RESET_ALL} ")
         
         if choice == '1':
             generate_and_queue_domains()
@@ -589,6 +676,8 @@ def interactive_menu():
             print(f"Available Domains: {Fore.GREEN}{stats['available']}{Style.RESET_ALL}")
             print(f"Domains in queue: {Fore.CYAN}{stats['in_queue']}{Style.RESET_ALL}")
         elif choice == '6':
+            view_queue_contents()
+        elif choice == '7':
             print(f"\n{Fore.GREEN}Goodbye!{Style.RESET_ALL}")
             break
         else:
