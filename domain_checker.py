@@ -9,9 +9,17 @@ from datetime import datetime, timedelta
 from tabulate import tabulate
 from colorama import Fore, Style, init
 from itertools import combinations, permutations
+from concurrent.futures import ThreadPoolExecutor
+import threading
+from contextlib import contextmanager
+from functools import lru_cache
 
 # Initialize colorama for cross-platform colored terminal text
 init()
+
+# Add at the top of the file
+_local = threading.local()
+_lock = threading.Lock()
 
 # Domain names to try
 BASE_DOMAINS = [
@@ -55,6 +63,18 @@ PRICE_DATA = {
 
 # SQLite database setup
 DB_FILE = "domain_registry.db"
+
+@contextmanager
+def get_db_connection():
+    """Thread-safe database connection pool."""
+    if not hasattr(_local, 'connection'):
+        with _lock:
+            _local.connection = sqlite3.connect(DB_FILE)
+    try:
+        yield _local.connection
+    except Exception as e:
+        _local.connection.rollback()
+        raise e
 
 def init_database():
     """Initialize the SQLite database with necessary tables if they don't exist."""
@@ -132,27 +152,37 @@ def save_domain_status(domain, available, price):
     conn.close()
 
 def add_domains_to_queue(domains):
-    """Add domains to the check queue if they aren't already in the database."""
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    
-    now = datetime.now().isoformat()
-    count = 0
-    
-    for domain in domains:
-        # Check if the domain is already in our database and recently checked
-        if not is_domain_in_database(domain):
-            # Check if it's already in the queue
-            cursor.execute("SELECT domain FROM domain_queue WHERE domain = ?", (domain,))
-            if not cursor.fetchone():
-                cursor.execute(
-                    "INSERT INTO domain_queue (domain, added_on) VALUES (?, ?)",
-                    (domain, now)
+    """Add domains to the check queue in batches."""
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        now = datetime.now().isoformat()
+        count = 0
+        
+        # Process in batches of 100
+        batch_size = 100
+        for i in range(0, len(domains), batch_size):
+            batch = domains[i:i + batch_size]
+            
+            # Filter out existing domains in one query
+            placeholders = ','.join('?' * len(batch))
+            cursor.execute(f"""
+                SELECT domain FROM domains 
+                WHERE domain IN ({placeholders})
+                AND last_checked > ?
+            """, batch + [datetime.now() - timedelta(days=30)])
+            
+            existing = {row[0] for row in cursor.fetchall()}
+            
+            # Insert new domains in batch
+            new_domains = [(d, now) for d in batch if d not in existing]
+            if new_domains:
+                cursor.executemany(
+                    "INSERT OR IGNORE INTO domain_queue (domain, added_on) VALUES (?, ?)",
+                    new_domains
                 )
-                count += 1
-    
-    conn.commit()
-    conn.close()
+                count += len(new_domains)
+        
+        conn.commit()
     return count
 
 def get_domains_from_queue(limit=20):
@@ -203,22 +233,17 @@ def check_domain_availability(domain):
         # Prevent rate limiting by sleeping between requests
         time.sleep(1)
 
+@lru_cache(maxsize=1000)
 def get_domain_price(domain):
-    """
-    Returns an estimated price for the domain.
-    """
+    """Cached version of domain price calculation."""
     tld = domain.split('.')[-1]
     base_price = PRICE_DATA.get(tld, 9.99)
     
-    # Premium domains cost more
     domain_name = domain.split('.')[0]
     if len(domain_name) < 8:
-        # Shorter names are more valuable
         base_price *= 1.5
     
-    # Add premium for certain valuable keywords
-    premium_keywords = ["ai", "auto", "smart", "boost", "pro"]
-    for keyword in premium_keywords:
+    for keyword in ["ai", "auto", "smart", "boost", "pro"]:
         if keyword in domain_name:
             base_price *= 1.1
     
@@ -226,23 +251,18 @@ def get_domain_price(domain):
 
 def check_domains_batch(limit=10):
     """Check a batch of domains from the queue and save results to database."""
-    # Get domains from queue
     domains_to_check = get_domains_from_queue(limit)
     
     if not domains_to_check:
         return []
     
     results = []
+    results_lock = threading.Lock()  # Thread-safe results list
     
     print(f"\nChecking {len(domains_to_check)} domains from queue...")
     
-    try:
-        # Check each domain
-        for i, domain in enumerate(domains_to_check):
-            sys.stdout.write(f"\rChecking: {domain} [{i+1}/{len(domains_to_check)}]")
-            sys.stdout.flush()
-            
-            # Check if already in database first (shouldn't be, but just in case)
+    def check_single_domain(domain):
+        try:
             if is_domain_in_database(domain):
                 available, price = get_domain_status_from_db(domain)
             else:
@@ -250,7 +270,6 @@ def check_domains_batch(limit=10):
                 price = get_domain_price(domain)
                 save_domain_status(domain, available, price)
             
-            # For display
             if not available:
                 status = f"{Fore.RED}Taken{Style.RESET_ALL}"
                 price_display = f"{Fore.RED}N/A{Style.RESET_ALL}"
@@ -258,11 +277,47 @@ def check_domains_batch(limit=10):
                 status = f"{Fore.GREEN}Available{Style.RESET_ALL}"
                 price_display = f"{Fore.GREEN}${price}{Style.RESET_ALL}"
             
-            results.append([domain, status, price_display])
+            with results_lock:
+                results.append([domain, status, price_display])
+                sys.stdout.write(f"\rChecked: {len(results)}/{len(domains_to_check)} domains")
+                sys.stdout.flush()
+                
+        except Exception as e:
+            print(f"\nError checking {domain}: {str(e)}")
+    
+    try:
+        total = len(domains_to_check)
+        bar_width = 40  # Fixed width for progress bar
+        
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = [executor.submit(check_single_domain, domain) for domain in domains_to_check]
+            
+            # Show progress bar
+            while True:
+                completed = sum(1 for f in futures if f.done())
+                percentage = completed / total
+                filled_length = int(bar_width * percentage)
+                empty_length = bar_width - filled_length
+                
+                # Create the bar with colors
+                bar = (f"{Fore.GREEN}{'█' * filled_length}{Style.RESET_ALL}"
+                      f"{Fore.WHITE}{'░' * empty_length}{Style.RESET_ALL}")
+                
+                # Show progress bar with percentage and count
+                sys.stdout.write(f"\rProgress: |{bar}| {percentage:.1%} ({completed}/{total} domains)")
+                sys.stdout.flush()
+                
+                if completed == total:
+                    break
+                time.sleep(0.1)
+            
+            print()  # New line after completion
+                
     except KeyboardInterrupt:
         print(f"\n\n{Fore.YELLOW}Search cancelled by user. Saving results so far...{Style.RESET_ALL}")
     
-    return results
+    print("\n")
+    return sorted(results, key=lambda x: "Available" in x[1], reverse=True)
 
 def get_all_available_domains():
     """Get all available domains from the database."""
@@ -315,40 +370,54 @@ def generate_domain_variations(keywords):
     keywords = [kw.lower().strip() for kw in keywords]
     variations = set()
     
-    # Direct combinations of keywords
-    for r in range(1, len(keywords) + 1):
+    # Start with shorter combinations first (1-2 keywords)
+    for r in range(1, min(3, len(keywords) + 1)):
         for combo in combinations(keywords, r):
             variations.add(''.join(combo))
     
-    # Add prefixes
-    for variation in list(variations):
+    # Add prefixes to shorter combinations only
+    short_variations = {v for v in variations if len(v) <= 12}
+    for variation in short_variations:
         for prefix in PREFIXES:
-            variations.add(f"{prefix}{variation}")
+            if len(prefix + variation) <= 15:  # Keep total length reasonable
+                variations.add(f"{prefix}{variation}")
     
-    # Add suffixes
-    for variation in list(variations):
+    # Add suffixes to shorter combinations only
+    for variation in short_variations:
         for suffix in SUFFIXES:
-            variations.add(f"{variation}{suffix}")
+            if len(variation + suffix) <= 15:  # Keep total length reasonable
+                variations.add(f"{variation}{suffix}")
     
-    # Prioritize shorter combinations first
+    # Add longer combinations only if they make sense
     for r in range(2, min(4, len(keywords) + 1)):
         for perm in permutations(keywords, r):
-            # Add without separator as primary option
-            variations.add(''.join(perm))
-            # Add hyphenated version as lower priority (may be filtered out later)
-            if len('-'.join(perm)) <= 15:  # Only add hyphenated if reasonably short
+            combined = ''.join(perm)
+            if len(combined) <= 15:  # Only add if reasonably short
+                variations.add(combined)
+            
+            # Add hyphenated version only for 2-word combinations that are short
+            if r == 2 and len('-'.join(perm)) <= 15:
                 variations.add('-'.join(perm))
     
-    # Filter out variations that are too long or too short
-    variations = {v for v in variations if 3 <= len(v) <= 63}
+    # Filter variations by length and remove any with multiple hyphens
+    variations = {v for v in variations if 3 <= len(v) <= 20 and v.count('-') <= 1}
     
-    # Generate full domain names with TLDs
-    domain_names = set()
-    for variation in variations:
+    # Sort variations by length and presence of hyphens (shorter and non-hyphenated first)
+    sorted_variations = sorted(variations, key=lambda x: (len(x), x.count('-')))
+    
+    # Generate full domain names with TLDs, prioritizing .com for shorter names
+    domain_names = []
+    for variation in sorted_variations:
+        # Always try .com first for shorter names
+        if len(variation) <= 10:
+            domain_names.append(f"{variation}.com")
+        
+        # Add other TLDs
         for tld in TLDS:
-            domain_names.add(f"{variation}.{tld}")
+            if tld != "com":  # Skip .com as it's already added for short names
+                domain_names.append(f"{variation}.{tld}")
     
-    return sorted(list(domain_names))
+    return domain_names
 
 def generate_and_queue_domains():
     """Interactive function to generate and queue domain names from keywords."""
