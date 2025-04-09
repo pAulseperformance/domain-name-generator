@@ -8,6 +8,7 @@ import os
 from datetime import datetime, timedelta
 from tabulate import tabulate
 from colorama import Fore, Style, init
+from itertools import combinations, permutations
 
 # Initialize colorama for cross-platform colored terminal text
 init()
@@ -39,6 +40,10 @@ TLDS = [
     "ai",
     "io"
 ]
+
+# Common domain name prefixes and suffixes
+PREFIXES = ["get", "try", "my", "the", "go", "use"]
+SUFFIXES = ["app", "hq", "pro", "io", "ai", "hub", "lab", "tech"]
 
 # Approximate price data based on common registrars
 PRICE_DATA = {
@@ -305,90 +310,150 @@ def get_database_stats():
         "in_queue": queue
     }
 
+def generate_domain_variations(keywords):
+    """Generate domain name variations from a list of keywords."""
+    keywords = [kw.lower().strip() for kw in keywords]
+    variations = set()
+    
+    # Direct combinations of keywords
+    for r in range(1, len(keywords) + 1):
+        for combo in combinations(keywords, r):
+            variations.add(''.join(combo))
+    
+    # Add prefixes
+    for variation in list(variations):
+        for prefix in PREFIXES:
+            variations.add(f"{prefix}{variation}")
+    
+    # Add suffixes
+    for variation in list(variations):
+        for suffix in SUFFIXES:
+            variations.add(f"{variation}{suffix}")
+    
+    # Prioritize shorter combinations first
+    for r in range(2, min(4, len(keywords) + 1)):
+        for perm in permutations(keywords, r):
+            # Add without separator as primary option
+            variations.add(''.join(perm))
+            # Add hyphenated version as lower priority (may be filtered out later)
+            if len('-'.join(perm)) <= 15:  # Only add hyphenated if reasonably short
+                variations.add('-'.join(perm))
+    
+    # Filter out variations that are too long or too short
+    variations = {v for v in variations if 3 <= len(v) <= 63}
+    
+    # Generate full domain names with TLDs
+    domain_names = set()
+    for variation in variations:
+        for tld in TLDS:
+            domain_names.add(f"{variation}.{tld}")
+    
+    return sorted(list(domain_names))
+
+def generate_and_queue_domains():
+    """Interactive function to generate and queue domain names from keywords."""
+    print(f"\n{Fore.CYAN}Domain Name Generator{Style.RESET_ALL}")
+    print(f"{Fore.YELLOW}Enter keywords separated by spaces (e.g., 'smart ai workflow'){Style.RESET_ALL}")
+    keywords_input = input(f"{Fore.CYAN}>{Style.RESET_ALL} ").strip()
+    
+    if not keywords_input:
+        print(f"{Fore.RED}No keywords provided.{Style.RESET_ALL}")
+        return
+    
+    keywords = keywords_input.split()
+    print(f"\n{Fore.YELLOW}Generating domain variations from keywords: {Fore.CYAN}{', '.join(keywords)}{Style.RESET_ALL}")
+    
+    domains = generate_domain_variations(keywords)
+    print(f"\n{Fore.GREEN}Generated {len(domains)} domain variations.{Style.RESET_ALL}")
+    
+    # Show preview of domains
+    preview_limit = 10
+    print(f"\n{Fore.YELLOW}Preview of first {preview_limit} domains:{Style.RESET_ALL}")
+    for domain in domains[:preview_limit]:
+        print(f"  {Fore.CYAN}- {domain}{Style.RESET_ALL}")
+    
+    if len(domains) > preview_limit:
+        print(f"  {Fore.YELLOW}... and {len(domains) - preview_limit} more{Style.RESET_ALL}")
+    
+    # Ask user if they want to queue these domains for checking
+    choice = input(f"\n{Fore.YELLOW}Would you like to queue these domains for availability checking? (y/n):{Style.RESET_ALL} ")
+    if choice.lower() == 'y':
+        added = add_domains_to_queue(domains)
+        print(f"\n{Fore.GREEN}Added {added} new domains to the check queue.{Style.RESET_ALL}")
+        print(f"{Fore.CYAN}You can check their availability using option 2 from the main menu.{Style.RESET_ALL}")
+    else:
+        print(f"\n{Fore.YELLOW}Domains were not queued.{Style.RESET_ALL}")
+
 def interactive_menu():
-    """Display an interactive menu for the domain checker."""
+    """Display and handle the interactive menu."""
     while True:
         print(f"\n{Fore.CYAN}╔═══════════════════════════════════════════════════════╗{Style.RESET_ALL}")
-        print(f"{Fore.CYAN}║ {Fore.YELLOW}AI Automation Agency Domain Availability Checker {Fore.CYAN}      ║{Style.RESET_ALL}")
+        print(f"{Fore.CYAN}║ {Fore.YELLOW}Domain Name Generator and Availability Checker {Fore.CYAN}      ║{Style.RESET_ALL}")
         print(f"{Fore.CYAN}╚═══════════════════════════════════════════════════════╝{Style.RESET_ALL}")
         
         stats = get_database_stats()
+        queue_count = get_queue_count()
         
         print(f"\n{Fore.YELLOW}Database Statistics:{Style.RESET_ALL}")
         print(f"Total domains checked: {stats['total_checked']}")
-        print(f"Available domains: {stats['available']}")
-        print(f"Domains in queue: {stats['in_queue']}")
+        print(f"Available domains: {Fore.GREEN}{stats['available']}{Style.RESET_ALL}")
+        print(f"Domains in queue: {Fore.CYAN}{queue_count}{Style.RESET_ALL}")
         
         print(f"\n{Fore.CYAN}Menu Options:{Style.RESET_ALL}")
-        print("1. Check a batch of domains from queue")
-        print("2. Add new domains to the queue")
-        print("3. Show all available domains")
-        print("4. Add custom domains to check")
-        print("5. Exit")
+        print(f"{Fore.WHITE}1. Generate domain names from keywords")
+        print("2. Check domains in queue")
+        print("3. View all available domains")
+        print("4. Add default domains to queue")
+        print(f"5. View database stats")
+        print(f"6. Exit{Style.RESET_ALL}")
         
-        choice = input("\nEnter your choice (1-5): ")
+        choice = input(f"\n{Fore.YELLOW}Select an option (1-6):{Style.RESET_ALL} ")
         
         if choice == '1':
-            limit = input("How many domains to check? [10]: ") or "10"
-            results = check_domains_batch(int(limit))
+            generate_and_queue_domains()
+        elif choice == '2':
+            if queue_count == 0:
+                print(f"\n{Fore.YELLOW}No domains in queue. Use option 1 or 4 to add domains.{Style.RESET_ALL}")
+                continue
+            
+            limit = int(input(f"\n{Fore.CYAN}How many domains to check? (default: 10):{Style.RESET_ALL} ") or "10")
+            results = check_domains_batch(limit)
             
             if results:
-                # Sort results - available domains first
-                results.sort(key=lambda x: "0" if "Available" in x[1] else "1")
-                print("\n")
-                print(tabulate(results, headers=["Domain", "Status", "Est. Price (USD/year)"], tablefmt="grid"))
+                print(f"\n{Fore.GREEN}Results:{Style.RESET_ALL}")
+                headers = ["Domain", "Status", "Est. Price"]
+                print(tabulate(results, headers=headers, tablefmt="grid"))
             else:
-                print(f"\n{Fore.YELLOW}No domains in queue to check. Add some with option 2 or 4.{Style.RESET_ALL}")
-        
-        elif choice == '2':
-            added = add_new_domains_to_check()
-            print(f"\n{Fore.GREEN}Added {added} new domains to the check queue.{Style.RESET_ALL}")
-        
+                print(f"\n{Fore.YELLOW}No domains were checked.{Style.RESET_ALL}")
         elif choice == '3':
-            available_domains = get_all_available_domains()
-            
-            if available_domains:
+            results = get_all_available_domains()
+            if results:
                 formatted_results = []
-                for domain, price in available_domains:
+                for domain, price in results:
                     formatted_results.append([
-                        domain, 
-                        f"{Fore.GREEN}Available{Style.RESET_ALL}", 
+                        domain,
+                        f"{Fore.GREEN}Available{Style.RESET_ALL}",
                         f"{Fore.GREEN}${price}{Style.RESET_ALL}"
                     ])
-                
-                print("\n")
-                print(tabulate(formatted_results, headers=["Domain", "Status", "Est. Price (USD/year)"], tablefmt="grid"))
-                print(f"\n{Fore.YELLOW}Found {len(available_domains)} available domains.{Style.RESET_ALL}")
+                print(f"\n{Fore.GREEN}Available Domains:{Style.RESET_ALL}")
+                headers = ["Domain", "Status", "Est. Price"]
+                print(tabulate(formatted_results, headers=headers, tablefmt="grid"))
             else:
-                print(f"\n{Fore.YELLOW}No available domains found in the database.{Style.RESET_ALL}")
-        
+                print(f"\n{Fore.YELLOW}No available domains found in database.{Style.RESET_ALL}")
         elif choice == '4':
-            print("\nEnter domain names to check, one per line.")
-            print("Format: just the domain name without TLD (e.g., 'mydomain')")
-            print("Type 'done' on a new line when finished.")
-            
-            custom_domains = []
-            while True:
-                domain_input = input("> ")
-                if domain_input.lower() == 'done':
-                    break
-                
-                if domain_input and '.' not in domain_input:
-                    for tld in TLDS:
-                        custom_domains.append(f"{domain_input}.{tld}")
-            
-            if custom_domains:
-                added = add_domains_to_queue(custom_domains)
-                print(f"\n{Fore.GREEN}Added {added} custom domains to the check queue.{Style.RESET_ALL}")
-            else:
-                print(f"\n{Fore.YELLOW}No valid domains entered.{Style.RESET_ALL}")
-        
+            added = add_new_domains_to_check()
+            print(f"\n{Fore.GREEN}Added {added} new domains to queue.{Style.RESET_ALL}")
         elif choice == '5':
+            stats = get_database_stats()
+            print(f"\n{Fore.YELLOW}Database Statistics:{Style.RESET_ALL}")
+            print(f"Total Domains Checked: {stats['total_checked']}")
+            print(f"Available Domains: {Fore.GREEN}{stats['available']}{Style.RESET_ALL}")
+            print(f"Domains in queue: {Fore.CYAN}{stats['in_queue']}{Style.RESET_ALL}")
+        elif choice == '6':
             print(f"\n{Fore.GREEN}Goodbye!{Style.RESET_ALL}")
             break
-        
         else:
-            print(f"\n{Fore.RED}Invalid choice. Please select 1-5.{Style.RESET_ALL}")
+            print(f"\n{Fore.RED}Invalid choice. Please try again.{Style.RESET_ALL}")
 
 def main():
     # Make sure database exists
