@@ -9,7 +9,7 @@ scikit-learn==1.4.1
 
 # Web Scraping
 beautifulsoup4==4.12.3
-requests==2.31.0
+requests==2.32.4
 
 # Database
 sqlalchemy==2.0.27
